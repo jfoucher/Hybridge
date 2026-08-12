@@ -95,6 +95,28 @@ private final class LiveHealthStoreWriter: HealthStoreWriting {
     }
 }
 
+/// Which types may be written, read once per export on the main actor.
+///
+/// File scope rather than nested in `HealthKitExporter` so it carries no global
+/// actor isolation: the builders below construct these off the main actor.
+private struct AuthFlags: Sendable {
+    var steps = false
+    var calories = false
+    var heartRate = false
+    var spo2 = false
+    var sleep = false
+    var workouts = false
+}
+
+/// Freshly-built HealthKit objects plus the timestamps they cover, handed from
+/// the builder task back to the main actor. `HKSample` is not `Sendable`, but
+/// every object here is constructed inside one builder call and never touched
+/// again by it once returned.
+private struct BuiltBatch: @unchecked Sendable {
+    var samples: [HKSample] = []
+    var covered: [String: [Int]] = [:]
+}
+
 /// Writes synced watch samples into Apple Health. Only samples newer than the
 /// last export are written, so repeated exports don't duplicate.
 @MainActor
@@ -179,7 +201,9 @@ final class HealthKitExporter: ObservableObject {
         lastExportDate = defaults.object(forKey: Self.lastExportKey) as? Date
         if let data = defaults.data(forKey: Self.exportedRangesKey),
            let decoded = try? JSONDecoder().decode([String: [ExportedRange]].self, from: data) {
-            exportedRanges = decoded
+            // Normalized on load so `alreadyExported` can binary-search: it
+            // relies on the sorted-and-disjoint invariant `merged` establishes.
+            exportedRanges = decoded.mapValues { Self.merged($0) }
         } else if let lastExport = lastExportDate {
             // Migration: existing installs have already written everything up
             // to `lastExportDate`. Seed one open-ended-at-the-start interval so
@@ -192,8 +216,30 @@ final class HealthKitExporter: ObservableObject {
     /// bucket is the pre-upgrade migration seed and applies to every watch.
     private func alreadyExported(_ timestamp: Int, watchID: UUID?) -> Bool {
         let key = watchID?.uuidString ?? "legacy"
-        for range in exportedRanges["*"] ?? [] where range.covers(timestamp) { return true }
-        for range in exportedRanges[key] ?? [] where range.covers(timestamp) { return true }
+        return Self.rangesCover(exportedRanges["*"] ?? [], timestamp)
+            || Self.rangesCover(exportedRanges[key] ?? [], timestamp)
+    }
+
+    /// Binary search over sorted, disjoint ranges (the invariant `merged`
+    /// establishes and `init` re-applies to decoded state).
+    ///
+    /// This was a linear scan, and the export asks it once per *stored* sample
+    /// — so it cost O(samples × ranges). Coverage fragments once per gap in the
+    /// data, which on real archives means thousands of ranges against hundreds
+    /// of thousands of samples: the export froze the main actor for minutes.
+    nonisolated static func rangesCover(_ ranges: [ExportedRange], _ timestamp: Int) -> Bool {
+        var low = 0
+        var high = ranges.count - 1
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if ranges[mid].end < timestamp {
+                low = mid + 1
+            } else if ranges[mid].start > timestamp {
+                high = mid - 1
+            } else {
+                return true
+            }
+        }
         return false
     }
 
@@ -318,26 +364,31 @@ final class HealthKitExporter: ObservableObject {
             try await requestAuthorization()
         }
 
+        // Read once rather than per sample. `authorizationStatus` is an ObjC
+        // round trip into HKHealthStore, and the activity loop below asked it
+        // three times for every stored sample — hundreds of thousands of calls
+        // on a large archive, all of them on the main actor.
+        let auth = AuthFlags(
+            steps: authorized(stepsType), calories: authorized(caloriesType),
+            heartRate: authorized(heartRateType), spo2: authorized(spo2Type),
+            sleep: authorized(sleepType), workouts: authorized(HKWorkoutType.workoutType()))
+
         // Snapshot on the main actor. `FitnessStore` publishes these arrays and
         // mutates them there (merge runs inside MainActor.run), so iterating
-        // them from this background task would race the copy-on-write buffer.
+        // them from a background task would race the copy-on-write buffer.
         var sleepSessions: [FitnessStore.SleepSession] = []
-        for daysBack in 0..<14 {
-            guard let day = Calendar.current.date(byAdding: .day, value: -daysBack, to: Date())
-            else { continue }
-            sleepSessions.append(contentsOf: fitness.sleepSessions(nightEnding: day))
+        if auth.sleep {
+            for daysBack in 0..<14 {
+                guard let day = Calendar.current.date(byAdding: .day, value: -daysBack, to: Date())
+                else { continue }
+                sleepSessions.append(contentsOf: fitness.sleepSessions(nightEnding: day))
+            }
         }
         let snapshot = StoreSnapshot(samples: fitness.samples,
                                      spo2: fitness.spo2Samples,
                                      workouts: fitness.workouts,
                                      sleepSessions: sleepSessions)
 
-        // Construct and save at most this many HealthKit objects at a time.
-        // The previous implementation built the entire multi-month export in
-        // memory and only chunked the eventual save calls.
-        let chunkSize = 5000
-        var batch: [HKSample] = []
-        batch.reserveCapacity(chunkSize + 3)
         var savedSampleCount = 0
         // The exact timestamps exported, per watch, recorded once the write
         // succeeds. NOT a min/max span: a span marks everything between the
@@ -346,85 +397,69 @@ final class HealthKitExporter: ObservableObject {
         // arrives later would be seen as already-exported and dropped forever
         // (§5.5). Collecting the actual timestamps preserves the gaps.
         var covered: [String: [Int]] = [:]
-        func note(_ timestamp: Int, _ watchID: UUID?) {
-            covered[watchID?.uuidString ?? "legacy", default: []].append(timestamp)
+        func note(_ built: BuiltBatch) {
+            for (key, timestamps) in built.covered {
+                covered[key, default: []].append(contentsOf: timestamps)
+            }
         }
-        func authorized(_ type: HKSampleType) -> Bool {
-            store.authorizationStatus(for: type) == .sharingAuthorized
+        // Saving a batch is the only main-actor work left in the loop: the
+        // HealthKit objects themselves are constructed off it (`build`).
+        func save(_ built: BuiltBatch) async throws {
+            guard !built.samples.isEmpty else { return note(built) }
+            try await store.save(built.samples)
+            savedSampleCount += built.samples.count
+            note(built)
         }
 
+        // Filtering stays here (a binary search per sample); only the selected
+        // samples cross over to be turned into HealthKit objects, a chunk at a
+        // time, so a multi-month first export never materializes in one piece.
+        var pending: [ActivitySample] = []
+        pending.reserveCapacity(Self.activityChunkSize)
         for sample in snapshot.samples
         where !alreadyExported(sample.timestamp, watchID: sample.watchID) {
-            let initialCount = batch.count
-            let start = Date(timeIntervalSince1970: TimeInterval(sample.timestamp))
-            let end = start.addingTimeInterval(60)
-            if authorized(stepsType), sample.stepCount > 0 {
-                batch.append(HKQuantitySample(
-                    type: stepsType,
-                    quantity: HKQuantity(unit: .count(), doubleValue: Double(sample.stepCount)),
-                    start: start, end: end,
-                    metadata: Self.syncMetadata(watchID: sample.watchID,
-                                                timestamp: sample.timestamp, kind: "steps")))
-            }
-            // The watch's per-minute calorie figure is a total-energy estimate
-            // (it accrues even at rest), so writing every sample into
-            // activeEnergyBurned inflates Apple's Move ring — completing it while
-            // idle. Only samples the watch flagged active count as active energy.
-            if authorized(caloriesType), sample.isActive && sample.calories > 0 {
-                batch.append(HKQuantitySample(
-                    type: caloriesType,
-                    quantity: HKQuantity(unit: .kilocalorie(), doubleValue: Double(sample.calories)),
-                    start: start, end: end,
-                    metadata: Self.syncMetadata(watchID: sample.watchID,
-                                                timestamp: sample.timestamp, kind: "kcal")))
-            }
-            if authorized(heartRateType), sample.hasValidHeartRate {
-                batch.append(HKQuantitySample(
-                    type: heartRateType,
-                    quantity: HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()),
-                                         doubleValue: Double(sample.heartRate)),
-                    start: start, end: start,
-                    metadata: Self.syncMetadata(watchID: sample.watchID,
-                                                timestamp: sample.timestamp, kind: "hr")))
-            }
-            if batch.count > initialCount { note(sample.timestamp, sample.watchID) }
-            if batch.count >= chunkSize {
-                let saving = batch
-                batch.removeAll(keepingCapacity: true)
-                try await store.save(saving)
-                savedSampleCount += saving.count
+            pending.append(sample)
+            if pending.count >= Self.activityChunkSize {
+                let chunk = pending
+                pending.removeAll(keepingCapacity: true)
+                let built = await Self.build(activity: chunk, auth: auth)
+                try await save(built)
             }
         }
+        if !pending.isEmpty {
+            let built = await Self.build(activity: pending, auth: auth)
+            try await save(built)
+        }
 
-        for sample in snapshot.spo2
-        where !alreadyExported(sample.timestamp, watchID: sample.watchID) {
-            guard authorized(spo2Type) else { continue }
-            guard sample.value > 0, sample.value <= 100 else { continue }
-            let date = Date(timeIntervalSince1970: TimeInterval(sample.timestamp))
-            batch.append(HKQuantitySample(
-                type: spo2Type,
-                quantity: HKQuantity(unit: .percent(), doubleValue: Double(sample.value) / 100.0),
-                start: date, end: date,
-                metadata: Self.syncMetadata(watchID: sample.watchID,
-                                        timestamp: sample.timestamp, kind: "spo2")))
-            note(sample.timestamp, sample.watchID)
-            if batch.count >= chunkSize {
-                let saving = batch
-                batch.removeAll(keepingCapacity: true)
-                try await store.save(saving)
-                savedSampleCount += saving.count
+        if auth.spo2 {
+            var pendingSpO2: [SpO2Sample] = []
+            pendingSpO2.reserveCapacity(Self.chunkSize)
+            for sample in snapshot.spo2
+            where !alreadyExported(sample.timestamp, watchID: sample.watchID) {
+                pendingSpO2.append(sample)
+                if pendingSpO2.count >= Self.chunkSize {
+                    let chunk = pendingSpO2
+                    pendingSpO2.removeAll(keepingCapacity: true)
+                    let built = await Self.build(spo2: chunk)
+                    try await save(built)
+                }
+            }
+            if !pendingSpO2.isEmpty {
+                let built = await Self.build(spo2: pendingSpO2)
+                try await save(built)
             }
         }
 
         // Inferred sleep sessions for the last 14 nights. These are derived
         // rather than recorded, so they carry no watch id; key them on the
         // session end and let the sync identifier dedup re-derived sessions
-        // (a session can grow as later samples arrive).
+        // (a session can grow as later samples arrive). At most a handful per
+        // run, so they are built inline.
         var sleepCovered: [Int] = []
+        var sleepBatch: [HKSample] = []
         for session in snapshot.sleepSessions
-        where !alreadyExported(session.endTimestamp, watchID: nil) {
-            guard authorized(sleepType) else { continue }
-            batch.append(HKCategorySample(
+        where auth.sleep && !alreadyExported(session.endTimestamp, watchID: nil) {
+            sleepBatch.append(HKCategorySample(
                 type: sleepType,
                 value: HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue,
                 start: Date(timeIntervalSince1970: TimeInterval(session.startTimestamp)),
@@ -432,29 +467,16 @@ final class HealthKitExporter: ObservableObject {
                 metadata: Self.syncMetadata(watchID: nil,
                                             timestamp: session.startTimestamp, kind: "sleep")))
             sleepCovered.append(session.endTimestamp)
-            if batch.count >= chunkSize {
-                let saving = batch
-                batch.removeAll(keepingCapacity: true)
-                try await store.save(saving)
-                savedSampleCount += saving.count
-            }
+        }
+        if !sleepBatch.isEmpty {
+            try await store.save(sleepBatch)
+            savedSampleCount += sleepBatch.count
         }
 
-        let workouts = authorized(HKWorkoutType.workoutType()) ? snapshot.workouts.filter {
+        let workouts = auth.workouts ? snapshot.workouts.filter {
             !alreadyExported($0.endTimestamp, watchID: $0.watchID)
                 && $0.endTimestamp > $0.startTimestamp
         } : []
-
-        guard !batch.isEmpty || savedSampleCount > 0 || !workouts.isEmpty else {
-            lastExportDate = Date()
-            return 0
-        }
-        if !batch.isEmpty {
-            let saving = batch
-            batch.removeAll(keepingCapacity: false)
-            try await store.save(saving)
-            savedSampleCount += saving.count
-        }
         for workout in workouts {
             try await store.saveWorkout(workout)
             // Checkpoint each successful workout immediately. If a later
@@ -472,6 +494,106 @@ final class HealthKitExporter: ObservableObject {
         }
         lastExportDate = Date()
         return savedSampleCount + workouts.count
+    }
+
+    private func authorized(_ type: HKSampleType) -> Bool {
+        store.authorizationStatus(for: type) == .sharingAuthorized
+    }
+
+    /// How many source samples are converted (and then saved) at a time. The
+    /// activity chunk is smaller because one sample yields up to three objects.
+    private static let chunkSize = 5000
+    private static let activityChunkSize = 2000
+
+    /// Builds the HealthKit objects for one chunk **off the main actor**.
+    ///
+    /// Constructing `HKQuantitySample`s is the bulk of an export's CPU time, and
+    /// this type is `@MainActor`, so it all ran on the main thread between the
+    /// (few) save suspension points — the UI froze for the whole export.
+    private nonisolated static func build(activity samples: [ActivitySample],
+                                          auth: AuthFlags) async -> BuiltBatch {
+        await Task.detached(priority: .utility) {
+            var built = BuiltBatch()
+            built.samples.reserveCapacity(samples.count)
+            for sample in samples {
+                let initialCount = built.samples.count
+                let start = Date(timeIntervalSince1970: TimeInterval(sample.timestamp))
+                let end = start.addingTimeInterval(60)
+                if auth.steps, sample.stepCount > 0 {
+                    built.samples.append(HKQuantitySample(
+                        type: HKQuantityType(.stepCount),
+                        quantity: HKQuantity(unit: .count(), doubleValue: Double(sample.stepCount)),
+                        start: start, end: end,
+                        metadata: Self.syncMetadata(watchID: sample.watchID,
+                                                    timestamp: sample.timestamp, kind: "steps")))
+                }
+                // The watch's per-minute calorie figure is a total-energy estimate
+                // (it accrues even at rest), so writing every sample into
+                // activeEnergyBurned inflates Apple's Move ring — completing it while
+                // idle. Only samples the watch flagged active count as active energy.
+                if auth.calories, sample.isActive && sample.calories > 0 {
+                    built.samples.append(HKQuantitySample(
+                        type: HKQuantityType(.activeEnergyBurned),
+                        quantity: HKQuantity(unit: .kilocalorie(), doubleValue: Double(sample.calories)),
+                        start: start, end: end,
+                        metadata: Self.syncMetadata(watchID: sample.watchID,
+                                                    timestamp: sample.timestamp, kind: "kcal")))
+                }
+                if auth.heartRate, sample.hasValidHeartRate {
+                    built.samples.append(HKQuantitySample(
+                        type: HKQuantityType(.heartRate),
+                        quantity: HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()),
+                                             doubleValue: Double(sample.heartRate)),
+                        start: start, end: start,
+                        metadata: Self.syncMetadata(watchID: sample.watchID,
+                                                    timestamp: sample.timestamp, kind: "hr")))
+                }
+                // A minute is covered once it has been dealt with: either it
+                // produced samples, or it holds nothing this exporter would ever
+                // write. Marking the empty ones matters — leaving them out
+                // punched a hole in coverage every idle minute (an overnight
+                // hour with three heart-rate readings became three separate
+                // ranges), and that fragmentation is what made the coverage
+                // lookup and its stored JSON grow without bound. A minute
+                // skipped only because its type is unauthorized is *not* noted,
+                // so it still exports if permission is granted later.
+                if built.samples.count > initialCount || !Self.hasExportableContent(sample) {
+                    built.covered[sample.watchID?.uuidString ?? "legacy", default: []]
+                        .append(sample.timestamp)
+                }
+            }
+            return built
+        }.value
+    }
+
+    /// Whether a sample holds anything the exporter writes, ignoring
+    /// authorization — the "was there ever anything here?" half of coverage.
+    private nonisolated static func hasExportableContent(_ sample: ActivitySample) -> Bool {
+        sample.stepCount > 0 || (sample.isActive && sample.calories > 0) || sample.hasValidHeartRate
+    }
+
+    private nonisolated static func build(spo2 samples: [SpO2Sample]) async -> BuiltBatch {
+        await Task.detached(priority: .utility) {
+            var built = BuiltBatch()
+            built.samples.reserveCapacity(samples.count)
+            for sample in samples {
+                let key = sample.watchID?.uuidString ?? "legacy"
+                guard sample.value > 0, sample.value <= 100 else {
+                    // Out-of-range readings are unwritable, not pending.
+                    built.covered[key, default: []].append(sample.timestamp)
+                    continue
+                }
+                let date = Date(timeIntervalSince1970: TimeInterval(sample.timestamp))
+                built.samples.append(HKQuantitySample(
+                    type: HKQuantityType(.oxygenSaturation),
+                    quantity: HKQuantity(unit: .percent(), doubleValue: Double(sample.value) / 100.0),
+                    start: date, end: date,
+                    metadata: Self.syncMetadata(watchID: sample.watchID,
+                                                timestamp: sample.timestamp, kind: "spo2")))
+                built.covered[key, default: []].append(sample.timestamp)
+            }
+            return built
+        }.value
     }
 
     /// Immutable copy of everything the export reads, taken on the main actor.

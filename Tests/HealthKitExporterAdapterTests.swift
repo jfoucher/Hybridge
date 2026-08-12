@@ -89,4 +89,51 @@ final class HealthKitExporterAdapterTests: XCTestCase {
         XCTAssertEqual(writer.workoutAttempts,
                        [first.startTimestamp, second.startTimestamp, second.startTimestamp])
     }
+
+    /// Idle minutes — no steps, no valid heart rate, not flagged active — hold
+    /// nothing this exporter writes, so they count as covered once seen. They
+    /// used to be left out of the coverage marks, which punched a hole in the
+    /// range list every idle minute: an overnight hour with a reading every
+    /// third minute became ~20 separate ranges instead of one. That growth is
+    /// what made the coverage lookup (asked once per stored sample) so
+    /// expensive that an export froze the UI.
+    @MainActor
+    func testIdleMinutesDoNotFragmentTheCoverageRanges() async throws {
+        let writer = MockHealthStoreWriter()
+        writer.authorizedIdentifiers = [HKQuantityType(.heartRate).identifier]
+        let suite = "HealthKitExporterAdapterTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let exporter = HealthKitExporter(store: writer, defaults: defaults)
+        let archive = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-coverage-\(UUID().uuidString).json")
+        let fitness = FitnessStore(fileURL: archive)
+
+        // One hour of minute samples, a heart-rate reading every third minute.
+        let base = Int(Date().timeIntervalSince1970) - 7_200
+        let samples = (0..<60).map { minute in
+            ActivitySample(timestamp: base + minute * 60, stepCount: 0, calories: 0,
+                           heartRate: minute % 3 == 0 ? 61 : 0,
+                           variability: 0, maxVariability: 0,
+                           heartRateQuality: minute % 3 == 0 ? 2 : 0,
+                           isActive: false, wearingState: 0)
+        }
+        _ = await fitness.merge(samples: samples, spo2: [], workouts: [])
+
+        let count = try await exporter.exportNewSamples(
+            from: fitness, requestingAuthorization: false)
+        XCTAssertEqual(count, 20, "only the minutes carrying a reading are written")
+
+        let stored = try XCTUnwrap(defaults.data(forKey: "healthExportedRanges"))
+        let ranges = try JSONDecoder()
+            .decode([String: [HealthKitExporter.ExportedRange]].self, from: stored)
+        let legacy = try XCTUnwrap(ranges["legacy"])
+        XCTAssertEqual(legacy.count, 1, "the whole hour is one contiguous range")
+        XCTAssertTrue(legacy[0].covers(base))
+        XCTAssertTrue(legacy[0].covers(base + 59 * 60))
+
+        // And the run is idempotent: nothing re-exports on a second pass.
+        let again = try await exporter.exportNewSamples(
+            from: fitness, requestingAuthorization: false)
+        XCTAssertEqual(again, 0)
+    }
 }

@@ -113,6 +113,39 @@ final class HealthExportRangeTests: XCTestCase {
         XCTAssertEqual(result[0].end, base + 120)
     }
 
+    // MARK: - Coverage lookup (binary search over the merged ranges)
+
+    /// The lookup used to be a linear scan asked once per *stored* sample, so a
+    /// fragmented range list turned the export into O(samples × ranges) on the
+    /// main actor. It now binary-searches, which is only correct on the sorted,
+    /// disjoint output of `merged` — these pin that agreement.
+    func testCoverAgreesWithLinearScanAcrossMergedRanges() {
+        let input = (0..<200).map { HealthKitExporter.ExportedRange(start: $0 * 1_000,
+                                                                   end: $0 * 1_000 + 300) }
+        let merged = HealthKitExporter.merged(input.shuffled())
+        for timestamp in stride(from: -500, through: 200 * 1_000 + 800, by: 37) {
+            XCTAssertEqual(HealthKitExporter.rangesCover(merged, timestamp),
+                           merged.contains { $0.covers(timestamp) },
+                           "binary search disagrees with a linear scan at \(timestamp)")
+        }
+    }
+
+    func testCoverOnEmptyAndBoundaryCases() {
+        XCTAssertFalse(HealthKitExporter.rangesCover([], 1_000))
+        let single = [HealthKitExporter.ExportedRange(start: 100, end: 200)]
+        XCTAssertTrue(HealthKitExporter.rangesCover(single, 100))
+        XCTAssertTrue(HealthKitExporter.rangesCover(single, 200))
+        XCTAssertFalse(HealthKitExporter.rangesCover(single, 99))
+        XCTAssertFalse(HealthKitExporter.rangesCover(single, 201))
+    }
+
+    func testCoverHandlesTheOpenEndedMigrationSeed() {
+        let seed = [HealthKitExporter.ExportedRange(start: .min, end: 1_700_000_000)]
+        XCTAssertTrue(HealthKitExporter.rangesCover(seed, 0))
+        XCTAssertTrue(HealthKitExporter.rangesCover(seed, 1_700_000_000))
+        XCTAssertFalse(HealthKitExporter.rangesCover(seed, 1_700_000_001))
+    }
+
     func testMigrationSeedCoversEverythingBeforeLastExport() {
         // Upgrading installs seed one open-ended interval so they don't
         // re-export months of history into Apple Health.
