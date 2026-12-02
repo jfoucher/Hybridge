@@ -141,7 +141,7 @@ def check_face(face):
             and info['l4'] == 'BPM 72' and info['l5'] == 'BATT 78%', \
             f'{face}: bad lines: {info}'
     if face == 'radar':
-        # mock epoch 1784732400 with tz +120 min lands on minute 0
+        # mock epoch 1784386800 with tz +120 min lands on minute 0
         assert info['sweep'] == 0 and info['hud1'] == '12.3k STEPS' \
             and info['hud2'] == '72 BPM', f'{face}: bad hud: {info}'
     if face == 'retro':
@@ -257,6 +257,20 @@ def check_face(face):
         # 225+210.6=436->76; date 18 -> (17/30)*270+225=378->18
         assert info['srot'] == 135 and info['brot'] == 76 \
             and info['drot'] == 18, f'{face}: bad registers: {info}'
+    if face == 'lunette':
+        # the mock clock is 2026-07-18 17:00 local, 4.21 days past the
+        # true new moon of 2026-07-14 09:44 UTC: frame 3 of the 24 the
+        # disc turns through in a synodic month, and the moon's own
+        # day 5.  The frame count here must match gen_assets.LUN_FRAMES.
+        assert info['moon'] == 'moon03' and info['phase'] == 'WAXING CRESCENT' \
+            and info['age'] == 'DAY 5' and info['dow'] == 'SAT' \
+            and info['date'] == '18' and info['mon'] == 'JUL', \
+            f'{face}: bad moon: {info}'
+    if face == 'warp':
+        # mock local time is 17:00 -> the four quadrant sprites of "1700"
+        assert info['s1'] == 'd1_1' and info['s2'] == 'd2_7' \
+            and info['s3'] == 'd3_0' and info['s4'] == 'd4_0', \
+            f'{face}: bad digits: {info}'
 
     assert 'forward_input:middle_short_press_release' in log, \
         f'{face}: unassigned button not forwarded'

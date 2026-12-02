@@ -14,7 +14,12 @@ var common = {
 };
 
 function get_common() { return common; }
-function get_unix_time() { return 1784732400; }
+/* 2026-07-18 15:00 UTC = local 17:00 at time_zone_local +120.  This has to
+ * be the same day as common.date above: a face is free to take the date
+ * from either, and the moonphase faces need the clock (a phase is under
+ * four days wide, a Lunette frame barely one), so a mismatch here would
+ * draw a moon days off the date on the same dial. */
+function get_unix_time() { return 1784386800; }
 function enable_time_telling() { return { hour_pos: 123, minute_pos: 231 }; }
 function disable_time_telling() { __log.push('disable_time_telling'); }
 function start_timer(node, name, ms) { __log.push('start_timer:' + name + ':' + ms); }

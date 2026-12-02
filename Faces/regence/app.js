@@ -36,19 +36,57 @@ return {
 			+ Math.floor(y / 400) + t[m - 1] + d) % 7;
 	},
 
+	"deg_sin": function (x) {
+		return Math.sin(x * (Math.PI / 180.0));
+	},
+
+	// Julian day of new moon number k (k = 0 is the one of 2000-01-06),
+	// Meeus ch. 49 with only the three leading periodic terms — within
+	// ~0.05 d of the full series, a twentieth of a frame here.
+	"new_moon": function (k) {
+		var t = k / 1236.85;
+		var mp = 201.5643 + 385.81693528 * k;   // moon's mean anomaly
+		return 2451550.09766 + 29.530588861 * k + 0.00015437 * t * t
+			- 0.40720 * this.deg_sin(mp)
+			+ 0.17241 * this.deg_sin(2.5534 + 29.10535670 * k)
+			+ 0.01608 * this.deg_sin(2 * mp);
+	},
+
+	// where we are in the current lunation: 0 at new, 1 at the next new.
+	// Both ends are *true* new moons, not a mean lunation counted off a
+	// fixed epoch — the orbit is elliptical, so a real new moon falls up
+	// to ~0.6 d either side of the mean one, most of a frame at 30 of
+	// them.  Time of day matters for the same reason: one frame is under
+	// a day, so a date alone cannot say which side of the new moon we
+	// are on.  Dividing by the month's own length rather than the mean
+	// 29.53 d keeps the fraction under 1: months run 29.27 to 29.84 d,
+	// and a long one would otherwise wrap past frame 29 onto frame 1
+	// half a day before it ended.
+	"moon_frac": function () {
+		// the phase is a sky event, the same in every time zone, so this
+		// is UTC — no time_zone_local offset
+		var jd = get_unix_time() / 86400.0 + 2440587.5;
+		var k = Math.floor((jd - 2451550.09766) / 29.530588861);
+		var nm = this.new_moon(k);
+		if (nm > jd)                    // mean lunation k has not run yet
+			nm = this.new_moon(--k);
+		var next = this.new_moon(k + 1);
+		if (next <= jd) {               // ... or it is already over
+			k += 1;
+			nm = next;
+			next = this.new_moon(k + 1);
+		}
+		return (jd - nm) / (next - nm);
+	},
+
 	// bosom-moon phase sprite: pick one of the pre-rendered disc-rotation
-	// frames from the moon's age (frame 0 = new .. 8 = full .. wraps)
-	"moon_frame": function (y, m, d) {
-		var a = Math.floor((14 - m) / 12);
-		var y2 = y + 4800 - a;
-		var m2 = m + 12 * a - 3;
-		var jdn = d + Math.floor((153 * m2 + 2) / 5) + 365 * y2
-			+ Math.floor(y2 / 4) - Math.floor(y2 / 100)
-			+ Math.floor(y2 / 400) - 32045;
-		var age = (jdn - 2451550) % 29.530588;
-		if (age < 0) age += 29.530588;
+	// frames (frame 0 = new .. 15 = full .. wraps).  Round, not floor:
+	// each sprite is centred on its phase, so the new-moon frame shows
+	// on the day the moon actually goes new instead of only from the day
+	// after
+	"moon_frame": function () {
 		var n = 30;
-		var i = Math.floor((age / 29.530588) * n) % n;
+		var i = Math.round(this.moon_frac() * n) % n;
 		return 'moon' + (i < 10 ? '0' : '') + i;
 	},
 
@@ -85,7 +123,7 @@ return {
 			"dat": this.date_angle(d),
 			"dow": this.dow_angle(w),
 			"pwr": this.pwr_angle(c.battery_soc || 0),
-			"moon": this.moon_frame(y, m, d)
+			"moon": this.moon_frame()
 		};
 	},
 

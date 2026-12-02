@@ -8,7 +8,8 @@ scratch with PIL (`gen_assets.py`) and every layout and app.js is
 written fresh against the layout-engine behavior documented in
 `FACE-DEVELOPMENT.md` next to this file.
 
-They all tell time with the physical hands only (no on-screen hands).
+The physical hands tell the time on all of them (no on-screen hands);
+Warp is the one that also prints it, in digits.
 
 | Face    | .wapp              | Shows |
 |---------|--------------------|-------|
@@ -45,6 +46,8 @@ They all tell time with the physical hands only (no on-screen hands).
 | Aria    | `ariaFace.wapp`    | White: two delicate hairline arcs trace steps and battery around the dial, with the readings set fine |
 | Ivory   | `ivoryFace.wapp`   | White: a porcelain dial with a railroad track and fine serif numerals; date framed at six, steps at twelve |
 | Seigaiha| `seigaihaFace.wapp`| White: the Japanese seigaiha wave-scallop pattern, with the date and steps in fine applied cartouches |
+| Warp    | `warpFace.wapp`    | The time in digits, warped: HH over MM, each numeral pushed onto a quarter of the dial so the four of them fill the round screen |
+| Lunette | `lunetteFace.wapp` | The whole upper half of the dial is one Breguet moon aperture — the moon climbs out of the left lobe, crosses the sky and sets behind the right one over a month; phase, calendar and the moon's age below the horizon |
 
 ## Data sources
 
@@ -207,3 +210,41 @@ forwarding, and no drawing while invisible.
   renders; 32 is known to blank the screen).
 * Value arcs on Rings run 14°..346° so the ring glyphs in the
   12 o'clock track gap stay visible.
+* **Warp's numerals are pre-warped sprites, one per digit per slot**
+  (`gen_assets.warp_map`/`render_warp_digit`): the layout engine can
+  only place an image, not distort one, so the distortion is baked at
+  build time. A numeral is drawn flat into its quadrant's square cell
+  and then mapped onto a quarter disc — Fong's elliptical grid mapping
+  run backwards, plus a radial rescale that opens a `WARP_R0` = 27 px
+  hole at the centre. The mapping preserves the sign of both axes, so
+  each cell paints only its own quadrant and the four sprites are plain
+  120×120 images at the four corners, seamed along the diameters. The
+  hole is the point, not a compromise: without it the four inner
+  corners — the busiest part of every glyph — would all meet under the
+  hands hub. 24-hour time keeps the set at 3+10+6+10 = 29 sprites
+  (~2.4 KB each, 79 KB packed, against the 160 KiB APP_CODE cap), and
+  the whole screen changing every minute is why this face refreshes du4
+  every 5th minute rather than every 15th.
+* **Lunette is regence's bosom moon at dial scale**, and everything
+  about it follows from that one decision
+  (`gen_assets.render_lunette_moon_frame`). The aperture's pivot is the
+  screen centre, so its straight edge is the horizontal diameter and its
+  arc is the dial's own rim; the proportions are regence's resolved for
+  a radius of 115 instead of 39.65. Three consequences worth knowing
+  before changing it:
+  * The moon crosses the sky **left to right** (regence's goes the other
+    way): a moon leaving the left lobe shows its right-hand limb first,
+    which is the northern hemisphere's waxing crescent. At 90 px across
+    the handedness is the difference between a moon phase and a mistake.
+  * The **frame count is a firmware budget, not a design choice.** Each
+    frame of an aperture this size costs ~4.1 KB of RLE, and APP_CODE
+    uploads over 163840 bytes are rejected outright — 30 frames (the
+    regence count) packs to 145 KB, 89 % of the ceiling. `LUN_FRAMES` is
+    24, ~121 KB, a step of 1.23 days of the moon's age. `app.js` divides
+    the month by the same number, so the two must move together.
+  * **Every star on this face is on the turning disc**, so a star is by
+    definition a thing that moves. The background carried a baked field
+    of them under the horizon for a while — same dots, pinned — and it
+    read as noise rather than as sky, and cost the ground stars a
+    keep-out box per text slot to stay out of the calendar. `bg_lunette`
+    is now the rim ring and nothing else.

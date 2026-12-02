@@ -59,7 +59,7 @@ FACES = ['sector', 'meteo', 'rings', 'pulse', 'daily',
          'horizon', 'meridian', 'almanac',
          'split', 'stack', 'type',
          'rayon', 'deco', 'aria', 'ivory', 'seigaiha', 'argyle', 'wicker',
-         'reptile', 'regence']
+         'reptile', 'regence', 'warp', 'lunette']
 
 # built faces ship inside the iOS companion app — all but these
 NOT_BUNDLED = {'calc', 'glass', 'gnomon', 'grande', 'iris',
@@ -95,9 +95,13 @@ SCENARIOS = {
 def layout_info_for(face, scenario='day'):
     """Run the face's real app.js under jerry; return (layout_info, common)."""
     sc = SCENARIOS[scenario]
-    # 2026-07-18 00:00 UTC is epoch 1784678400; tz +120 like the watch
+    # 2026-07-18 00:00 UTC is epoch 1784332800; tz +120 like the watch.
+    # This has to be the same day as common.date below: a face is free to
+    # take the date from either, and Regence's moon phase needs the clock
+    # (a phase frame is under a day wide), so a mismatch here would draw a
+    # moon four days off the date on the same dial.
     tz = 120
-    epoch = 1784678400 + (sc['hour'] * 60 + sc['minute'] - tz) * 60
+    epoch = 1784332800 + (sc['hour'] * 60 + sc['minute'] - tz) * 60
 
     prelude = f"""
 var common = {{

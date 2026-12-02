@@ -41,16 +41,52 @@ return {
 			+ Math.floor(y / 400) + t[m - 1] + d) % 7;
 	},
 
-	"moon_phase": function (y, m, d) {
-		var a = Math.floor((14 - m) / 12);
-		var y2 = y + 4800 - a;
-		var m2 = m + 12 * a - 3;
-		var jdn = d + Math.floor((153 * m2 + 2) / 5) + 365 * y2
-			+ Math.floor(y2 / 4) - Math.floor(y2 / 100)
-			+ Math.floor(y2 / 400) - 32045;
-		var age = (jdn - 2451550) % 29.530588;
-		if (age < 0) age += 29.530588;
-		return Math.round(age / 29.530588 * 8) % 8;
+	"deg_sin": function (x) {
+		return Math.sin(x * (Math.PI / 180.0));
+	},
+
+	// Julian day of new moon number k (k = 0 is the one of 2000-01-06),
+	// Meeus ch. 49 with only the three leading periodic terms — within
+	// ~0.05 d of the full series, a hundredth of a phase here.
+	"new_moon": function (k) {
+		var t = k / 1236.85;
+		var mp = 201.5643 + 385.81693528 * k;   // moon's mean anomaly
+		return 2451550.09766 + 29.530588861 * k + 0.00015437 * t * t
+			- 0.40720 * this.deg_sin(mp)
+			+ 0.17241 * this.deg_sin(2.5534 + 29.10535670 * k)
+			+ 0.01608 * this.deg_sin(2 * mp);
+	},
+
+	// where we are in the current lunation: 0 at new, 1 at the next new.
+	// Both ends are *true* new moons, not a mean lunation counted off a
+	// fixed epoch — the orbit is elliptical, so a real new moon falls up
+	// to ~0.6 d either side of the mean one, and a phase here is only
+	// 3.7 d wide.  Time of day matters for the same reason, so this
+	// reads the clock rather than the date.  Dividing by the month's own
+	// length rather than the mean 29.53 d keeps the fraction under 1:
+	// months run 29.27 to 29.84 d, and a long one would otherwise run
+	// off the end of the sprite list half a day before it ended.
+	"moon_frac": function () {
+		// the phase is a sky event, the same in every time zone, so this
+		// is UTC — no time_zone_local offset
+		var jd = get_unix_time() / 86400.0 + 2440587.5;
+		var k = Math.floor((jd - 2451550.09766) / 29.530588861);
+		var nm = this.new_moon(k);
+		if (nm > jd)                    // mean lunation k has not run yet
+			nm = this.new_moon(--k);
+		var next = this.new_moon(k + 1);
+		if (next <= jd) {               // ... or it is already over
+			k += 1;
+			nm = next;
+			next = this.new_moon(k + 1);
+		}
+		return (jd - nm) / (next - nm);
+	},
+
+	// phase index 0..7; round, not floor, so each sprite is centred on
+	// its phase and new/full show on the day the event happens
+	"moon_phase": function () {
+		return Math.round(this.moon_frac() * 8) % 8;
 	},
 
 	"compute": function () {
@@ -60,8 +96,7 @@ return {
 			"json_file": 'seigaiha_layout',
 			"date": this.dows[dow] + ' ' + (c.date || 1),
 			"steps": this.fmt_steps(c.step_count),
-			"moon": 'phase' + this.moon_phase(c.year || 2026,
-				(c.month || 0) + 1, c.date || 1)
+			"moon": 'phase' + this.moon_phase()
 		};
 	},
 

@@ -28,6 +28,7 @@ FONT_LABEL = '/System/Library/Fonts/Supplemental/DIN Condensed Bold.ttf'
 FONT_VALUE = ('/System/Library/Fonts/Helvetica.ttc', 1)  # Bold — previews only
 FONT_SERIF = '/System/Library/Fonts/Supplemental/Baskerville.ttc'
 FONT_MONO = '/System/Library/Fonts/SFNSMono.ttf'
+FONT_HEAVY = '/System/Library/Fonts/Supplemental/Arial Black.ttf'
 
 
 def label_font(px):
@@ -1982,6 +1983,274 @@ def bg_regence():
     return final
 
 
+# ------------------------------------------------- Lunette: the big moon
+#
+# Regence's bosom moon, taken out of its corner and opened up to the whole
+# upper half of the dial.  Two things change with the scale and nothing
+# else does: the pivot is the screen centre, so the aperture's straight
+# edge IS the horizontal diameter and its sky is exactly the top half of
+# the face; and the aperture arc is the dial's own rim rather than a small
+# window inside it.  The proportions are regence's, resolved for
+# RD = 115 instead of 39.65 (moon = 2/3 of the lobe separation, lobe a
+# hair over the moon so a hidden moon is properly hidden, sky tangent to
+# both lobes so it springs off their tips).
+#
+# One consequence of the size: the moon crosses the sky the other way
+# round from regence's.  The disc turns so that a moon leaves the LEFT
+# lobe, climbs over the crown and sets behind the right one, which puts
+# the first sliver of a waxing moon on its right-hand limb — the northern
+# hemisphere's crescent.  Regence's little aperture reads as an ornament
+# and nobody checks its handedness; a 90px moon is the face, and it would
+# be wrong the other way about.
+LUN_PIVOT = (120, 120)      # disc rotation centre = lobe midpoint = hub
+LUN_HALF = 68               # half the lobe separation = moon orbit radius
+LUN_RM = 45                 # moon radius
+LUN_RL = 47                 # lobe radius; over RM so age 0 is clean
+LUN_RD = LUN_HALF + LUN_RL          # aperture radius, 115 = the dial rim
+LUN_RC = LUN_HALF - LUN_RM          # centre lobe, 23: never eats a phase
+# Sprite bbox on the 240 canvas: the aperture plus a pixel of slack, and
+# nothing below the horizon (the lobes are semicircles standing on it).
+# 232x118 — inside the RLE format's 255px ceiling either way.
+LUN_CROP = (4, 4, 236, 122)
+# Frames per synodic month; app.js divides the month by the same number.
+# The disc turns 180 deg over them, so a step is LUN_HALF * 180/n degrees
+# of arc — 9px here, small enough that the moon reads as gliding.  This
+# is the one dimension the firmware, not the design, decides: an aperture
+# this size costs ~4.1 KB a frame, and APP_CODE uploads over 163840 bytes
+# are rejected outright (status 134).  Regence's 30 frames came to a
+# 145 KB .wapp, 89% of the ceiling with the preview and the background
+# still to pay for; 24 lands at ~121 KB and gives up one day of
+# resolution — a step is 1.23 days of the moon's age instead of 0.98.
+LUN_FRAMES = 24
+
+# The sky's own stars ride the disc, so each one drifts across the
+# aperture over the month and out the other side; they are scattered over
+# the disc's full 360 deg, since half of them are under the horizon (and
+# invisible) at any one time.  Seeded rejection sampling rather than a
+# hand-written table: this sky is fifteen times regence's and no table
+# that big survives a change of geometry.
+LUN_STAR_SEED = 20260810
+LUN_STAR_COUNT = 96         # over the whole disc, so ~half are up
+LUN_STAR_GAP = 13
+# The maria, in the moon's own frame (radius, angle, size).  A 90px disc
+# of flat LITE is a hole in the sky, not a moon; these break it up.  All
+# of them stay well inside the limb, so the edge the lobe rim eats stays
+# a clean circle.
+LUN_MARIA = [(16, 130, 9), (13, 40, 6.5), (24, 300, 5),
+             (8, 235, 4.5), (27, 195, 3.5), (30, 85, 3)]
+# There are no stars below the horizon, and that is the point: every star
+# on this face is on the turning disc, so a star is a thing that moves.
+# The ground half carried a baked field of them for a while and it read as
+# noise — identical dots to the ones overhead, but pinned, so the eye
+# stopped believing that any of them were going anywhere.  The rim ring
+# and the type are all the ground gets.
+
+
+def lun_disc_stars():
+    """Star positions in the turning disc's frame: (radius, angle, size,
+    dim).  Anything inside the centre lobe is skipped — it would never be
+    seen — and the outermost ring stops short of the aperture arc so a
+    star is never cut in half by it."""
+    rng = random.Random(LUN_STAR_SEED)
+    stars, placed = [], []
+    r0, r1 = LUN_RC + 4, LUN_RD - 5
+    for _ in range(30000):
+        if len(stars) >= LUN_STAR_COUNT:
+            break
+        # sqrt-distributed radius, so the density is even over the area
+        # rather than piling up round the pivot
+        r = math.sqrt(rng.uniform((r0 / r1) ** 2, 1.0)) * r1
+        a = rng.uniform(0, 360)
+        x, y = r * math.cos(math.radians(a)), r * math.sin(math.radians(a))
+        if any(math.hypot(x - sx, y - sy) < LUN_STAR_GAP
+               for sx, sy in placed):
+            continue
+        placed.append((x, y))
+        stars.append((r, a, rng.uniform(1.2, 1.9), rng.random() < 0.32))
+    return stars
+
+
+def render_lunette_moon_frame(i, n=LUN_FRAMES):
+    """One frame of the aperture: the starry disc (two moons + stars)
+    turned to rotation i, clipped to the top half, with the three dial
+    lobes and their bezels drawn on top.  Frame 0 is the new moon, dead
+    behind a lobe at either end of the horizon.  Cropped to the aperture;
+    drawn over the background."""
+    phi = i * (180.0 / n)                   # disc rotation for this frame
+    px, py = LUN_PIVOT
+
+    def spin(r, a):
+        """Point at disc-radius r, disc-angle a, once the disc has turned.
+        Angle 0 is along the horizon to the right and 90 straight up;
+        subtracting phi is what sends the moons left-to-right."""
+        t = math.radians(a - phi)
+        return (px + r * math.cos(t), py - r * math.sin(t))
+
+    img = Image.new('RGBA', (W * SS, W * SS), CLEAR)
+    dome = P(px - LUN_RD, py - LUN_RD, px + LUN_RD, py + LUN_RD)
+    a0 = 180                                # PIL start angle of the sky half
+
+    # night sky + stars + the two moons, all clipped to the aperture
+    sky = Image.new('RGBA', img.size, CLEAR)
+    sd = ImageDraw.Draw(sky)
+    sd.pieslice(dome, a0, a0 + 180, fill=BLACK)
+    for r, a, sr, dim in lun_disc_stars():
+        x, y = spin(r, a)
+        circle(sd, x, y, sr, fill=LITE if dim else WHITE)
+    for ang in (0, 180):        # two moons, half a turn apart on the disc
+        mx, my = spin(LUN_HALF, ang)
+        circle(sd, mx, my, LUN_RM, fill=LITE)   # one shade below white
+        for mr, ma, ms in LUN_MARIA:
+            t = math.radians(ma - phi)
+            circle(sd, mx + mr * math.cos(t), my - mr * math.sin(t), ms,
+                   fill=DARK)
+    mask = Image.new('L', img.size, 0)
+    ImageDraw.Draw(mask).pieslice(dome, a0, a0 + 180, fill=255)
+    sky.putalpha(ImageChops.multiply(sky.split()[3], mask))
+    img.alpha_composite(sky)
+
+    # The lobes stand on the horizon, over the sky: the two the moons hide
+    # behind and the small decorative one between them (which the hands
+    # hub covers all but the crown of).  Filled the same black as the
+    # ground below, so they read as landscape rather than as shutters —
+    # a moon simply goes down behind one — and only their bezels draw.
+    d = ImageDraw.Draw(img)
+    lobes = [((px - LUN_HALF, py), LUN_RL), ((px + LUN_HALF, py), LUN_RL),
+             ((px, py), LUN_RC)]
+    for (lx, ly), rl in lobes:
+        circle(d, lx, ly, rl, fill=BLACK)
+    d.arc(dome, a0, a0 + 180, fill=LITE, width=int(1.4 * SS))
+    for (lx, ly), rl in lobes:
+        d.arc(P(lx - rl, ly - rl, lx + rl, ly + rl), a0, a0 + 180,
+              fill=LITE, width=int(1.1 * SS))
+
+    x0, y0, x1, y1 = LUN_CROP
+    return img.crop((x0 * SS, y0 * SS, x1 * SS, y1 * SS))
+
+
+def bg_lunette():
+    """The ground half, and nothing that moves: a black field and the dial
+    rim closing the circle the aperture arc opens.  Everything else on
+    this face — sky, stars, moons, lobes — belongs to the sprite."""
+    cx, cy = LUN_PIVOT
+    img = canvas(bg=BLACK)
+    # the rim is one circle with the aperture arc: same centre, same
+    # radius, same shade, so the sky's edge and the ground's are the
+    # same line and the sprite lands exactly on it
+    circle(ImageDraw.Draw(img), cx, cy, LUN_RD, outline=LITE, w=1.4)
+    return img
+
+
+def bg_warp():
+    """Warp's dial is the numerals themselves — the background only has
+    to be the black field they are cut out of (and to wipe the previous
+    minute's digits on every redraw)."""
+    img = canvas()
+    circle(ImageDraw.Draw(img), 120, 120, 119, fill=BLACK)
+    return img
+
+
+# ------------------------------------------------------- warped numerals
+#
+# Warp's four digit slots are quarter discs, not rectangles: a numeral is
+# drawn flat into the quadrant's square cell and then pushed out onto its
+# quarter of the dial, so the four of them tile the round screen edge to
+# edge.  The mapping is Fong's elliptical grid mapping (square -> disc)
+# run backwards — for every destination pixel, where did it come from —
+# with one extra step: the radius is rescaled so the innermost ring of
+# the source lands on a circle of WARP_R0 rather than on the centre.
+# That punches a hole where the hands hub sits, and it is what keeps each
+# numeral's inner corner (which the hub would otherwise swallow) visible.
+#
+# Sign-preserving in both axes, so a cell only ever paints its own
+# quadrant: each sprite is a plain 120x120 image placed at that corner,
+# and the seams between them are the vertical and horizontal diameters.
+
+WARP_R = 118.0            # dial radius the flat square is mapped onto
+WARP_R0 = 27.0            # centre hole; the hands hub is r=15 (HUB_R)
+WARP_Q = 120              # one quadrant / one sprite, in final pixels
+WARP_RIM = 4              # flat-space margin on the two rim sides
+WARP_SEAM = 6             # ... and on the two sides facing the centre
+_warp_maps = {}
+
+
+def warp_map(sx, sy):
+    """Destination pixel -> source pixel for the (sx, sy) quadrant.
+
+    Indices into supersampled WARP_Q-sized cells; -1 means "off the
+    dial or inside the hub hole", i.e. transparent.  The map depends
+    only on the quadrant, so all ten numerals of a slot share one."""
+    if (sx, sy) in _warp_maps:
+        return _warp_maps[(sx, sy)]
+    hi = WARP_Q * SS
+    rho0 = WARP_R0 / WARP_R
+    r2 = 2 * math.sqrt(2)
+    out = []
+    for py in range(hi):
+        for px in range(hi):
+            # sprite pixel -> distance from the screen centre, then to the
+            # unit disc the mapping is defined on
+            ox = (px + 0.5) / SS
+            oy = (py + 0.5) / SS
+            if sx < 0:
+                ox = WARP_Q - ox
+            if sy < 0:
+                oy = WARP_Q - oy
+            u, v = sx * ox / WARP_R, sy * oy / WARP_R
+            rho = math.hypot(u, v)
+            if rho < rho0 or rho > 1.0:
+                out.append(-1)
+                continue
+            k = (rho - rho0) / (1.0 - rho0) / rho     # open the centre hole
+            u, v = u * k, v * k
+            a, b = 2 + u * u - v * v, 2 - u * u + v * v
+            x = 0.5 * (math.sqrt(max(0.0, a + r2 * u))
+                       - math.sqrt(max(0.0, a - r2 * u)))
+            y = 0.5 * (math.sqrt(max(0.0, b + r2 * v))
+                       - math.sqrt(max(0.0, b - r2 * v)))
+            ix = int(hi - abs(x) * hi) if sx < 0 else int(abs(x) * hi)
+            iy = int(hi - abs(y) * hi) if sy < 0 else int(abs(y) * hi)
+            out.append(iy * hi + ix if 0 <= ix < hi and 0 <= iy < hi else -1)
+    _warp_maps[(sx, sy)] = out
+    return out
+
+
+def warp_cell(ch, sx, sy):
+    """The flat cell for one numeral: the glyph stretched to a square,
+    rim margin on the outside, the wider seam margin towards the centre
+    (where the warp fans it out again)."""
+    hi = WARP_Q * SS
+    rim, seam = WARP_RIM * SS, WARP_SEAM * SS
+    n = hi - rim - seam
+    glyph = Image.new('L', (hi, hi), 0)
+    ImageDraw.Draw(glyph).text((hi / 2, hi / 2), ch,
+                               font=ImageFont.truetype(FONT_HEAVY, 400),
+                               fill=255, anchor='mm')
+    glyph = glyph.crop(glyph.getbbox()).resize((n, n),
+                                               Image.Resampling.LANCZOS)
+    cell = Image.new('L', (hi, hi), 0)
+    cell.paste(glyph, (rim if sx < 0 else seam, rim if sy < 0 else seam))
+    return cell
+
+
+def render_warp_digit(ch, sx, sy):
+    """One 120x120 sprite: white ink, glyph coverage as the alpha, so the
+    numerals composite over the dial and over each other's seams."""
+    hi = WARP_Q * SS
+    src = warp_cell(ch, sx, sy).tobytes()
+    ink = Image.frombytes(
+        'L', (hi, hi), bytes(0 if i < 0 else src[i] for i in warp_map(sx, sy)))
+    img = Image.new('RGBA', (hi, hi), WHITE)
+    img.putalpha(ink)
+    return img
+
+
+# slot -> (quadrant signs, the numerals it ever has to show): 24-hour
+# time, so the hour tens only run 0..2 and the minute tens 0..5
+WARP_SLOTS = [('d1', (-1, -1), '012'), ('d2', (1, -1), '0123456789'),
+              ('d3', (-1, 1), '012345'), ('d4', (1, 1), '0123456789')]
+
+
 BACKGROUNDS = {'sector': bg_sector, 'meteo': bg_meteo, 'rings': bg_rings,
                'pulse': bg_pulse, 'daily': bg_daily, 'fluted': bg_fluted,
                'reserve': bg_reserve, 'tty': bg_tty, 'radar': bg_radar,
@@ -1997,7 +2266,8 @@ BACKGROUNDS = {'sector': bg_sector, 'meteo': bg_meteo, 'rings': bg_rings,
                'deco': bg_deco, 'aria': bg_aria,
                'ivory': bg_ivory, 'seigaiha': bg_seigaiha,
                'argyle': bg_argyle, 'wicker': bg_wicker,
-               'reptile': bg_reptile, 'regence': bg_regence}
+               'reptile': bg_reptile, 'regence': bg_regence,
+               'warp': bg_warp, 'lunette': bg_lunette}
 
 
 
@@ -2095,10 +2365,18 @@ def render(face, outdir):
             save(name, render_daynight(name), 14)
     if face == 'almanac':
         save('mark', render_mark())
+    if face == 'warp':
+        for slot, (sx, sy), digits in WARP_SLOTS:
+            for ch in digits:
+                save(slot + '_' + ch, render_warp_digit(ch, sx, sy), WARP_Q)
     if face == 'regence':
         x0, y0, x1, y1 = REG_MOON_CROP
         for i in range(REG_MOON_FRAMES):
             save('moon%02d' % i, render_regence_moon_frame(i), (x1 - x0, y1 - y0))
+    if face == 'lunette':
+        x0, y0, x1, y1 = LUN_CROP
+        for i in range(LUN_FRAMES):
+            save('moon%02d' % i, render_lunette_moon_frame(i), (x1 - x0, y1 - y0))
     return out
 
 
